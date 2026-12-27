@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "commuter"
-version = "0.2.0"
+version = "0.2.1"
 description = "Portable AI coding session transfer between machines (Claude Code push/pull)"
 readme = "README.md"
 license = {text = "MIT"}
