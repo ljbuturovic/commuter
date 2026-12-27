@@ -21,12 +21,12 @@ from commuter.pathmap import encode_project_path
 # `commuter from`
 # --------------------------------------------------------------------------- #
 
-def _fake_run_factory(calls, *, export_rc=0, scp_rc=0):
+def _fake_run_factory(calls, *, export_rc=0, export_stderr=b"", scp_rc=0):
     """subprocess.run stand-in: fakes the remote export, scp-down, and remote rm."""
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         if cmd[0] == "ssh" and "commuter export" in cmd[2]:
-            return SimpleNamespace(returncode=export_rc, stdout=b"")
+            return SimpleNamespace(returncode=export_rc, stdout=b"", stderr=export_stderr)
         if cmd[0] == "scp":
             # Download: cmd = ["scp", "-q", "host:/tmp/...json", localdest]
             if scp_rc == 0 and ":" in cmd[2]:
@@ -34,10 +34,10 @@ def _fake_run_factory(calls, *, export_rc=0, scp_rc=0):
                     "tool": "commuter",
                     "session": {"id": "aaaa", "project_dir": "/x"},
                 }))
-            return SimpleNamespace(returncode=scp_rc, stdout=b"")
+            return SimpleNamespace(returncode=scp_rc, stdout=b"", stderr=b"")
         if cmd[0] == "ssh" and "rm -f" in cmd[2]:
-            return SimpleNamespace(returncode=0, stdout=b"")
-        return SimpleNamespace(returncode=0, stdout=b"")
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
     return fake_run
 
 
@@ -84,6 +84,34 @@ def test_from_uses_project_dir_override_for_remote(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     ssh_export = [c for c in calls if c[0] == "ssh" and "commuter export" in c[2]]
     assert "cd /remote/cvic &&" in ssh_export[0][2]
+
+
+def test_from_reports_missing_remote_project(tmp_path, monkeypatch):
+    cwd = tmp_path / "peripheral"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    calls = []
+    monkeypatch.setattr(
+        cli_mod.subprocess,
+        "run",
+        _fake_run_factory(
+            calls,
+            export_rc=1,
+            export_stderr=(
+                f"✗ No session found for current directory: {cwd}\n".encode()
+            ),
+        ),
+    )
+    monkeypatch.setattr(cli_mod, "cmd_import", lambda **kw: None)
+
+    result = CliRunner().invoke(cli_mod.cli, ["from", "ljubljana"])
+    assert result.exit_code != 0
+    assert "No Claude Code project for" in result.output
+    assert str(cwd) in result.output
+    assert "ljubljana" in result.output
+    assert "Remote export failed" not in result.output
+    assert "Ensure commuter is installed" not in result.output
+    assert not any(c[0] == "scp" for c in calls)
 
 
 def test_from_reports_remote_export_failure(tmp_path, monkeypatch):

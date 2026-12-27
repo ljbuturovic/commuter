@@ -616,18 +616,29 @@ def cmd_from(hostname, project_dir, verbose):
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"cd {shlex.quote(remote_dir)} && {remote_export}"
     )
-    exported = subprocess.run(["ssh", hostname, remote_shell], stdin=subprocess.DEVNULL)
+    exported = subprocess.run(
+        ["ssh", hostname, remote_shell],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    )
+    remote_err = (exported.stderr or b"").decode(errors="replace")
     if exported.returncode == 255:
         err_console.print(f"[red]✗ Could not connect to {hostname} over ssh.[/red]")
         err_console.print("  Check the hostname and that passwordless ssh is set up.")
         sys.exit(1)
+    if exported.returncode != 0 and "No session found for current directory" in remote_err:
+        err_console.print(
+            f"[red]✗ No Claude Code project for {remote_dir} on {hostname}.[/red]"
+        )
+        sys.exit(1)
     if exported.returncode != 0:
+        if remote_err.strip():
+            err_console.print(remote_err.rstrip())
         err_console.print(
             f"[red]✗ Remote export failed on {hostname} (ssh exit {exported.returncode}).[/red]"
         )
         err_console.print(
-            f"  Ensure commuter is installed on {hostname} (visible to non-interactive"
-            f" ssh) and that a session exists for the project at {remote_dir}."
+            f"  Ensure commuter is installed on {hostname} and visible to non-interactive ssh."
         )
         sys.exit(1)
 
