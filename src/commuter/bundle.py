@@ -22,12 +22,14 @@ def create(
     git_snapshot: dict,
     lineage_hash: str,
     backend_version: str | None = None,
+    message_count: int | None = None,
 ) -> dict:
     now = datetime.now(timezone.utc).isoformat()
 
     started_at = conversation[0].get("timestamp", now) if conversation else now
     last_activity = conversation[-1].get("timestamp", now) if conversation else now
-    message_count = sum(1 for e in conversation if e.get("type") in ("user", "assistant"))
+    if message_count is None:
+        message_count = sum(1 for e in conversation if e.get("type") in ("user", "assistant"))
 
     return {
         "version": BUNDLE_VERSION,

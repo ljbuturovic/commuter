@@ -21,11 +21,23 @@ from . import git_utils
 from . import lineage as lineage_mod
 from . import pathmap
 from .backends.claude_code import ClaudeCodeBackend
+from .backends.codex import CodexBackend
 
 console = Console()
 err_console = Console(stderr=True)
 
 BACKEND = ClaudeCodeBackend()
+
+
+def _backend(agent: str | None):
+    """Claude stays the default instance. Codex is only built when asked for."""
+    if agent == "codex":
+        return CodexBackend()
+    return BACKEND
+
+
+def _bundle_agent(bundle: dict) -> str:
+    return "codex" if bundle.get("backend") == CodexBackend.name else "claude"
 
 
 # ---------------------------------------------------------------------------
@@ -43,12 +55,22 @@ def cli():
 # ---------------------------------------------------------------------------
 
 @cli.command("list")
-def cmd_list():
-    """List all Claude Code sessions on this machine."""
-    sessions = BACKEND.discover()
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default="claude",
+    show_default=True,
+    help="Which tool's sessions to list.",
+)
+def cmd_list(agent):
+    """List sessions on this machine. Claude Code unless --agent codex."""
+    sessions = _backend(agent).discover()
 
     if not sessions:
-        console.print("[yellow]No sessions found.[/yellow]")
+        if agent == "codex":
+            console.print("[yellow]No Codex sessions found.[/yellow]")
+        else:
+            console.print("[yellow]No sessions found.[/yellow]")
         return
 
     table = Table(box=box.SIMPLE_HEAD, show_edge=False)
@@ -88,9 +110,17 @@ def cmd_list():
     help="Export the session for the current directory (as `push`/`to` select it)",
 )
 @click.option("--compress", is_flag=True, help="Gzip compress the output bundle")
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default="claude",
+    show_default=True,
+    help="Which tool's session to export.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
+def cmd_export(session_id, output, latest, from_cwd, compress, agent, verbose):
     """Export a session to a portable bundle file."""
+    backend = _backend(agent)
     if from_cwd:
         # Select the current directory's session the same way `push`/`to` do —
         # by physical project dir. This is what `commuter from <host>` runs on
@@ -99,14 +129,14 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
             err_console.print("[red]✗ --from-cwd cannot be combined with SESSION_ID or --latest[/red]")
             sys.exit(1)
         cwd = str(Path.cwd())
-        info = _select_session_for_cwd(cwd)
+        info = _select_session_for_cwd(cwd, backend)
         if not info:
-            err_console.print(f"[red]✗ No session found for current directory: {cwd}[/red]")
+            err_console.print(f"[red]✗ {_missing_session_text(cwd, agent)}[/red]")
             sys.exit(1)
         session_id = info.session_id
         if verbose:
             console.print(f"  Using session for {cwd}: {session_id[:7]}")
-        bndl = _create_bundle_for_cwd(cwd, info)
+        bndl = _create_bundle_for_cwd(cwd, info, backend)
         git_snapshot = bndl.get("git_snapshot", {})
     else:
         if not session_id and not latest:
@@ -114,7 +144,7 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
             latest = True
 
         if latest:
-            info = BACKEND.latest_session()
+            info = backend.latest_session()
             if not info:
                 err_console.print("[red]No sessions found.[/red]")
                 sys.exit(1)
@@ -125,7 +155,7 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
         console.print(f"  Exporting session [cyan]{session_id[:7]}[/cyan]...")
 
         try:
-            data = BACKEND.export_session(session_id)
+            data = backend.export_session(session_id)
         except ValueError as e:
             err_console.print(f"[red]✗ {e}[/red]")
             sys.exit(1)
@@ -135,7 +165,7 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
         git_snapshot = git_utils.get_snapshot(data["project_dir"])
 
         bndl = bundle_mod.create(
-            backend=BACKEND.name,
+            backend=backend.name,
             session_id=data["session_id"],
             project_dir=data["project_dir"],
             conversation=conversation,
@@ -143,6 +173,7 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
             git_snapshot=git_snapshot,
             lineage_hash=lineage_hash,
             backend_version=data.get("backend_version"),
+            message_count=data.get("message_count"),
         )
 
     output_path = Path(output)
@@ -174,8 +205,14 @@ def cmd_export(session_id, output, latest, from_cwd, compress, verbose):
 @click.option("--replace", is_flag=True, help="Force replace existing session without prompting")
 @click.option("--no-launch", is_flag=True, help="Import but do not launch Claude Code")
 @click.option("--dry-run", is_flag=True, help="Show what would happen without making changes")
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default=None,
+    help="Require this tool. Omit to follow the bundle. An old commuter rejects --agent.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_import(bundle_file, project_dir, replace, no_launch, dry_run, verbose):
+def cmd_import(bundle_file, project_dir, replace, no_launch, dry_run, agent, verbose):
     """Import a session bundle and resume it in Claude Code."""
     if dry_run:
         console.print("  [yellow]Dry run — no changes will be made.[/yellow]")
@@ -194,6 +231,13 @@ def cmd_import(bundle_file, project_dir, replace, no_launch, dry_run, verbose):
         sys.exit(1)
 
     session = bndl["session"]
+    bundle_agent = _bundle_agent(bndl)
+    if agent and agent != bundle_agent:
+        err_console.print(
+            f"[red]✗ Bundle is a {bundle_agent} session, not {agent}.[/red]"
+        )
+        sys.exit(1)
+    backend = _backend(bundle_agent)
     src_project_dir = session["project_dir"]
 
     # Resolve local project directory
@@ -252,7 +296,7 @@ def cmd_import(bundle_file, project_dir, replace, no_launch, dry_run, verbose):
     imported_conv = session.get("conversation", [])
     session_id = session["id"]
 
-    existing = _find_existing_session(project_dir, session_id)
+    existing = None if bundle_agent == "codex" else _find_existing_session(project_dir, session_id)
 
     if existing and existing.session_id != session_id:
         # Different session exists for this project
@@ -293,19 +337,25 @@ def cmd_import(bundle_file, project_dir, replace, no_launch, dry_run, verbose):
 
     # Write session to disk
     try:
-        written_id = BACKEND.import_session(bndl, project_dir, dry_run=dry_run)
+        written_id = backend.import_session(bndl, project_dir, dry_run=dry_run)
     except Exception as e:
         err_console.print(f"[red]✗ Import failed: {e}[/red]")
         sys.exit(1)
 
     if no_launch or dry_run:
         if dry_run:
-            console.print(f"  [dim]Would launch: claude --resume {written_id}[/dim]")
+            if backend.name == "codex":
+                console.print(f"  [dim]Would launch: codex resume {written_id}[/dim]")
+            else:
+                console.print(f"  [dim]Would launch: claude --resume {written_id}[/dim]")
         return
 
     console.print()
-    console.print("  Launching Claude Code with restored session...")
-    BACKEND.launch(written_id, project_dir)
+    if backend.name == "codex":
+        console.print("  Launching Codex with restored session...")
+    else:
+        console.print("  Launching Claude Code with restored session...")
+    backend.launch(written_id, project_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -370,8 +420,15 @@ def config_show():
 # ---------------------------------------------------------------------------
 
 @cli.command("push")
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default="claude",
+    show_default=True,
+    help="Which tool's session to push.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_push(verbose):
+def cmd_push(agent, verbose):
     """Export the current directory's session to the configured transfer directory."""
     transfer_dir = config_mod.get_transfer_dir()
     if not transfer_dir:
@@ -380,10 +437,11 @@ def cmd_push(verbose):
         sys.exit(1)
 
     cwd = str(Path.cwd())
-    info = _select_session_for_cwd(cwd)
+    backend = _backend(agent)
+    info = _select_session_for_cwd(cwd, backend)
 
     if not info:
-        err_console.print(f"[red]✗ No session found for current directory: {cwd}[/red]")
+        err_console.print(f"[red]✗ {_missing_session_text(cwd, agent)}[/red]")
         err_console.print("  Run [bold]commuter list[/bold] to see all sessions.")
         sys.exit(1)
 
@@ -392,7 +450,7 @@ def cmd_push(verbose):
 
     output_path = pending_dir / f"{info.session_id}.json"
 
-    bndl = _create_bundle_for_cwd(cwd, info)
+    bndl = _create_bundle_for_cwd(cwd, info, backend)
     bundle_mod.write(bndl, output_path)
 
     msg_count = bndl["session"]["message_count"]
@@ -405,8 +463,14 @@ def cmd_push(verbose):
 
 @cli.command("pull")
 @click.option("--dry-run", is_flag=True, help="Show what would happen without making changes")
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default=None,
+    help="Only import bundles for this tool. Omit to import every pending bundle.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_pull(dry_run, verbose):
+def cmd_pull(dry_run, agent, verbose):
     """Import all pending sessions from the configured transfer directory."""
     transfer_dir = config_mod.get_transfer_dir()
     if not transfer_dir:
@@ -429,12 +493,16 @@ def cmd_pull(dry_run, verbose):
             console.rule(f"[dim]{bundle_file.stem[:7]}[/dim]")
 
         # Peek at the bundle to get the project dir for the final summary
+        bndl = None
         try:
             bndl = bundle_mod.read(str(bundle_file))
             src_dir = bndl["session"]["project_dir"]
             local_dir = _resolve_project_dir(src_dir) or src_dir
         except Exception:
             local_dir = str(bundle_file.stem)
+
+        if agent and bndl is not None and _bundle_agent(bndl) != agent:
+            continue
 
         ctx.invoke(
             cmd_import,
@@ -443,6 +511,7 @@ def cmd_pull(dry_run, verbose):
             replace=True,
             no_launch=True,
             dry_run=dry_run,
+            agent=None,
             verbose=verbose,
         )
 
@@ -450,14 +519,19 @@ def cmd_pull(dry_run, verbose):
             history_dir.mkdir(parents=True, exist_ok=True)
             bundle_file.rename(history_dir / bundle_file.name)
 
-        imported_dirs.append(local_dir)
+        if bndl is not None and _bundle_agent(bndl) == "codex":
+            imported_dirs.append(
+                f"cd {local_dir} && codex resume {bndl['session']['id']}"
+            )
+        else:
+            imported_dirs.append(f"cd {local_dir} && claude --continue")
 
     if imported_dirs:
         console.print()
         n = len(imported_dirs)
         console.print(f"  [green]✓[/green] Imported {n} session(s). To resume:")
-        for d in imported_dirs:
-            console.print(f"    cd {d} && claude --continue")
+        for hint in imported_dirs:
+            console.print(f"    {hint}")
 
 
 # ---------------------------------------------------------------------------
@@ -471,8 +545,15 @@ def cmd_pull(dry_run, verbose):
     type=click.Path(),
     help="Remote project directory override",
 )
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default="claude",
+    show_default=True,
+    help="Which tool's session to send.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_to(hostname, project_dir, verbose):
+def cmd_to(hostname, project_dir, agent, verbose):
     """Send the current directory's session TO HOSTNAME over ssh/scp.
 
     No shared transfer directory (Dropbox) is involved. HOSTNAME is anything ssh
@@ -482,13 +563,14 @@ def cmd_to(hostname, project_dir, verbose):
     Afterwards, on HOSTNAME:  cd <project> && claude --continue
     """
     cwd = str(Path.cwd())
-    info = _select_session_for_cwd(cwd)
+    backend = _backend(agent)
+    info = _select_session_for_cwd(cwd, backend)
     if not info:
-        err_console.print(f"[red]✗ No session found for current directory: {cwd}[/red]")
+        err_console.print(f"[red]✗ {_missing_session_text(cwd, agent)}[/red]")
         err_console.print("  Run [bold]commuter list[/bold] to see all sessions.")
         sys.exit(1)
 
-    bndl = _create_bundle_for_cwd(cwd, info)
+    bndl = _create_bundle_for_cwd(cwd, info, backend)
     remote_path = f"/tmp/commuter-{info.session_id}.json"
 
     with tempfile.NamedTemporaryFile(
@@ -532,6 +614,11 @@ def cmd_to(hostname, project_dir, verbose):
         ]
         if project_dir:
             remote_import_cmd.extend(["--project-dir", project_dir])
+        # Only the non-default agent is sent. An old remote then rejects the
+        # flag instead of importing a Codex bundle into Claude's store.
+        # The default command line stays exactly `commuter import ... --no-launch`.
+        if agent != "claude":
+            remote_import_cmd.extend(["--agent", agent])
         if verbose:
             remote_import_cmd.append("--verbose")
 
@@ -564,7 +651,10 @@ def cmd_to(hostname, project_dir, verbose):
         f" ({msg_count} messages, {size_kb}KB) → {hostname}"
     )
     console.print(f"  Resume on {hostname}:")
-    if project_dir:
+    resume_dir = project_dir or cwd
+    if agent == "codex":
+        console.print(f"    cd {resume_dir} && codex resume {info.session_id}")
+    elif project_dir:
         console.print(f"    cd {project_dir} && claude --continue")
     else:
         console.print(f"    cd {cwd} && claude --continue")
@@ -585,8 +675,15 @@ cli.add_command(_cmd_host)
     type=click.Path(),
     help="Remote project directory (defaults to the current directory's path)",
 )
+@click.option(
+    "--agent",
+    type=click.Choice(["claude", "codex"]),
+    default="claude",
+    show_default=True,
+    help="Which tool's session to pull. Codex: codex resume <id> afterwards.",
+)
 @click.option("-v", "--verbose", is_flag=True)
-def cmd_from(hostname, project_dir, verbose):
+def cmd_from(hostname, project_dir, agent, verbose):
     """Pull the current project's session FROM HOSTNAME over ssh/scp.
 
     The mirror of `commuter to`: it asks HOSTNAME to export the session for this
@@ -608,10 +705,13 @@ def cmd_from(hostname, project_dir, verbose):
     # 1. Ask the remote to export the session for the project directory. The
     #    selection (most-recent session for that dir) runs THERE, so we cd into
     #    the project on the remote and let `export --from-cwd` pick it.
-    remote_export = shlex.join(
-        ["commuter", "export", "--from-cwd", "-o", remote_bundle]
-        + (["--verbose"] if verbose else [])
-    )
+    export_cmd = ["commuter", "export", "--from-cwd", "-o", remote_bundle]
+    # Absent for Claude, so the remote argv stays what older commuters expect.
+    if agent != "claude":
+        export_cmd.extend(["--agent", agent])
+    if verbose:
+        export_cmd.append("--verbose")
+    remote_export = shlex.join(export_cmd)
     remote_shell = (
         'export PATH="$HOME/.local/bin:$PATH"; '
         f"cd {shlex.quote(remote_dir)} && {remote_export}"
@@ -625,6 +725,11 @@ def cmd_from(hostname, project_dir, verbose):
     if exported.returncode == 255:
         err_console.print(f"[red]✗ Could not connect to {hostname} over ssh.[/red]")
         err_console.print("  Check the hostname and that passwordless ssh is set up.")
+        sys.exit(1)
+    if exported.returncode != 0 and "No Codex session for " in remote_err:
+        err_console.print(
+            f"[red]✗ No Codex session for {remote_dir} on {hostname}.[/red]"
+        )
         sys.exit(1)
     if exported.returncode != 0 and "No session found for current directory" in remote_err:
         err_console.print(
@@ -663,6 +768,7 @@ def cmd_from(hostname, project_dir, verbose):
 
         # 3. Import locally — reuses path-map, git, and continuity handling.
         ctx = click.get_current_context()
+        pulled = bundle_mod.read(str(local_bundle))
         ctx.invoke(
             cmd_import,
             bundle_file=str(local_bundle),
@@ -670,6 +776,7 @@ def cmd_from(hostname, project_dir, verbose):
             replace=True,
             no_launch=True,
             dry_run=False,
+            agent=None,
             verbose=verbose,
         )
     finally:
@@ -677,33 +784,47 @@ def cmd_from(hostname, project_dir, verbose):
 
     console.print(f"  [green]✓[/green] Pulled session from {hostname}")
     console.print("  Resume here:")
-    console.print("    claude --continue")
+    if _bundle_agent(pulled) == "codex":
+        console.print(f"    codex resume {pulled['session']['id']}")
+    else:
+        console.print("    claude --continue")
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _select_session_for_cwd(cwd: str):
+def _missing_session_text(cwd: str, agent: str) -> str:
+    if agent == "codex":
+        return f"No Codex session for {cwd}"
+    return f"No session found for current directory: {cwd}"
+
+
+def _select_session_for_cwd(cwd: str, backend=None):
     """Return the most recent session that physically lives in cwd's project dir.
 
-    Associates a session with the current directory by where its transcript file
-    physically lives (PROJECTS_DIR/<encoded-cwd>/), exactly how Claude Code maps
-    sessions to projects — NOT by the `cwd` recorded inside the transcript. Those
-    two diverge after a folder rename (e.g. krunic→cvic), which would otherwise
-    select a different session than the one `claude --continue` resumes here.
+    Associates a Claude session with the current directory by where its transcript
+    file physically lives (PROJECTS_DIR/<encoded-cwd>/), exactly how Claude Code
+    maps sessions to projects — NOT by the `cwd` recorded inside the transcript.
+    Those two diverge after a folder rename (e.g. krunic→cvic), which would
+    otherwise select a different session than the one `claude --continue` resumes
+    here. Codex threads are selected by their cwd column instead.
     Returns None if no session matches. discover() is sorted most-recent-first.
     """
+    backend = BACKEND if backend is None else backend
+    if backend.name == "codex":
+        return backend.session_for_cwd(cwd)
     encoded_cwd = pathmap.encode_project_path(cwd)
     matching = [
-        s for s in BACKEND.discover()
+        s for s in backend.discover()
         if s.jsonl_path and s.jsonl_path.parent.name == encoded_cwd
     ]
     return matching[0] if matching else None
 
 
-def _create_bundle_for_cwd(cwd: str, info) -> dict:
-    data = BACKEND.export_session(info.session_id)
+def _create_bundle_for_cwd(cwd: str, info, backend=None) -> dict:
+    backend = BACKEND if backend is None else backend
+    data = backend.export_session(info.session_id)
     conversation = data["conversation"]
     lineage_hash = lineage_mod.compute(conversation)
     # Tag the bundle with the current directory (where the session lives now),
@@ -712,7 +833,7 @@ def _create_bundle_for_cwd(cwd: str, info) -> dict:
     git_snapshot = git_utils.get_snapshot(cwd)
 
     return bundle_mod.create(
-        backend=BACKEND.name,
+        backend=backend.name,
         session_id=data["session_id"],
         project_dir=cwd,
         conversation=conversation,
@@ -720,6 +841,7 @@ def _create_bundle_for_cwd(cwd: str, info) -> dict:
         git_snapshot=git_snapshot,
         lineage_hash=lineage_hash,
         backend_version=data.get("backend_version"),
+        message_count=data.get("message_count"),
     )
 
 

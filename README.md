@@ -139,6 +139,9 @@ If both machines use the same paths, skip this step.
 | `commuter pull` | Import all pending sessions from transfer dir |
 | `commuter to HOSTNAME` | Send current directory's session directly to a host over SSH |
 | `commuter from HOSTNAME` | Pull the current project's session from a host over SSH |
+| `commuter from HOSTNAME --agent codex` | Same, for a Codex CLI session (`codex resume <id>` afterwards) |
+
+`--agent` defaults to `claude`. Pass `--agent codex` on `list`, `export`, `push`, `to`, and `from`. `import` and `pull` follow the bundle, so the flag can be omitted there. Both machines need this version before the first Codex transfer. Codex itself must already have been run once on the destination, so its state database exists.
 
 ### Import flags
 

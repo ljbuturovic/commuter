@@ -57,6 +57,7 @@ def test_from_exports_remotely_copies_back_and_imports(tmp_path, monkeypatch):
     ssh_export = [c for c in calls if c[0] == "ssh" and "commuter export" in c[2]]
     assert len(ssh_export) == 1
     assert "commuter export --from-cwd -o /tmp/commuter-from-" in ssh_export[0][2]
+    assert "--agent" not in ssh_export[0][2]
     assert f"cd {cwd} &&" in ssh_export[0][2]
 
     # Bundle is copied back from the remote, then the remote temp is cleaned up.
@@ -84,6 +85,31 @@ def test_from_uses_project_dir_override_for_remote(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.output
     ssh_export = [c for c in calls if c[0] == "ssh" and "commuter export" in c[2]]
     assert "cd /remote/cvic &&" in ssh_export[0][2]
+
+
+def test_from_codex_forwards_agent_and_reports_missing_session(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    monkeypatch.setattr(
+        cli_mod.subprocess,
+        "run",
+        _fake_run_factory(
+            calls,
+            export_rc=1,
+            export_stderr=b"\xe2\x9c\x97 No Codex session for /tmp/peripheral\n",
+        ),
+    )
+    monkeypatch.setattr(cli_mod, "cmd_import", lambda **kw: None)
+
+    result = CliRunner().invoke(cli_mod.cli, ["from", "ljubljana", "--agent", "codex"])
+    assert result.exit_code != 0
+    ssh = [c for c in calls if c[0] == "ssh" and "commuter export" in c[2]]
+    assert len(ssh) == 1
+    assert "--agent codex" in ssh[0][2]
+    assert "No Codex session for" in result.output
+    assert "ljubljana" in result.output
+    assert "Ensure commuter is installed" not in result.output
+    assert not any(c[0] == "scp" for c in calls)
 
 
 def test_from_reports_missing_remote_project(tmp_path, monkeypatch):
